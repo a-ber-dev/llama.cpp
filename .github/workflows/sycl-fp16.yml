@@ -30,11 +30,15 @@ jobs:
       - uses: actions/checkout@v6
       - id: c
         run: |
-          SHA=$(curl -s "https://api.github.com/repos/ggml-org/llama.cpp/commits/master" | jq -r .sha)
+          SHA=$(git ls-remote https://github.com/ggml-org/llama.cpp refs/heads/master | cut -f1 | head -n1)
           LAST=$(cat .sycl-fp16-last-sha 2>/dev/null || true)
           echo "upstream master=$SHA, last built=$LAST"
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::bad upstream sha: '$SHA'"
+            exit 1
+          fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          if [ -n "$SHA" ] && [ "$SHA" != "$LAST" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "$SHA" != "$LAST" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
 
   build:
     needs: check
