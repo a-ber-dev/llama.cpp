@@ -1,12 +1,12 @@
-name: Build Windows SYCL FP16 (llama.cpp master)
+name: Build Windows SYCL (master, fp32+fp16 + perplexity)
 
 on:
   schedule:
-    - cron: '0 4 * * *'      # раз в сутки, 04:00 UTC
-  workflow_dispatch:          # кнопка "Run workflow" вручную
+    - cron: '0 4 * * *'
+  workflow_dispatch:
 
 permissions:
-  contents: write             # чтобы коммитить файл с последним собранным sha
+  contents: write
 
 concurrency:
   group: sycl-fp16
@@ -44,6 +44,16 @@ jobs:
     needs: check
     if: ${{ needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fp32
+            f16: OFF
+            remember: false
+          - name: fp16
+            f16: ON
+            remember: true
     steps:
       - name: Checkout own fork (для файла last-sha)
         uses: actions/checkout@v6
@@ -70,7 +80,7 @@ jobs:
           Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
           "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Build llama-server (SYCL, FP16)
+      - name: Build llama-server + llama-perplexity + llama-bench (SYCL ${{ matrix.name }})
         working-directory: src
         shell: cmd
         run: |
@@ -79,10 +89,10 @@ jobs:
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DBUILD_SHARED_LIBS=ON ^
-            -DGGML_CPU=ON -DGGML_SYCL=ON -DGGML_SYCL_F16=ON ^
+            -DGGML_CPU=ON -DGGML_SYCL=ON -DGGML_SYCL_F16=${{ matrix.f16 }} ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON
-          cmake --build build --target llama-server -j %NUMBER_OF_PROCESSORS%
+          cmake --build build --target llama-server llama-perplexity llama-bench -j %NUMBER_OF_PROCESSORS%
 
       - name: Pack runtime DLLs + binaries
         working-directory: src
@@ -111,21 +121,21 @@ jobs:
           cp "${{ env.ONEAPI_ROOT }}/tcm/latest/bin/tcm.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/tcm/latest/bin/libhwloc-15.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/umf/latest/bin/umf.dll" ./build/bin
-          7z a -snl llama-bin-win-sycl-fp16-x64.zip ./build/bin/*
+          7z a -snl llama-bin-win-sycl-${{ matrix.name }}-x64.zip ./build/bin/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: llama-win-sycl-fp16-${{ needs.check.outputs.sha }}
-          path: src/llama-bin-win-sycl-fp16-x64.zip
+          name: llama-win-sycl-${{ matrix.name }}-${{ needs.check.outputs.sha }}
+          path: src/llama-bin-win-sycl-${{ matrix.name }}-x64.zip
           archive: false
 
       - name: Remember built sha
-        if: success()
+        if: ${{ success() && matrix.remember }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           echo "${{ needs.check.outputs.sha }}" > .sycl-fp16-last-sha
           git add .sycl-fp16-last-sha
-          git commit -m "sycl-fp16: built ${{ needs.check.outputs.sha }}" || true
+          git commit -m "sycl: built ${{ needs.check.outputs.sha }}" || true
           git push
