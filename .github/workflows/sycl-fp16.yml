@@ -1,0 +1,127 @@
+name: Build Windows SYCL FP16 (llama.cpp master)
+
+on:
+  schedule:
+    - cron: '0 4 * * *'      # раз в сутки, 04:00 UTC
+  workflow_dispatch:          # кнопка "Run workflow" вручную
+
+permissions:
+  contents: write             # чтобы коммитить файл с последним собранным sha
+
+concurrency:
+  group: sycl-fp16
+  cancel-in-progress: false
+
+env:
+  WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
+  WINDOWS_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
+  WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel
+  WINDOWS_DNNL: intel.oneapi.win.dnnl
+  LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
+  ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.c.outputs.sha }}
+      changed: ${{ steps.c.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: c
+        run: |
+          SHA=$(curl -s "https://api.github.com/repos/ggml-org/llama.cpp/commits/master" | jq -r .sha)
+          LAST=$(cat .sycl-fp16-last-sha 2>/dev/null || true)
+          echo "upstream master=$SHA, last built=$LAST"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if [ -n "$SHA" ] && [ "$SHA" != "$LAST" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
+
+  build:
+    needs: check
+    if: ${{ needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-2022
+    steps:
+      - name: Checkout own fork (для файла last-sha)
+        uses: actions/checkout@v6
+
+      - name: Clone upstream llama.cpp at master sha
+        uses: actions/checkout@v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.check.outputs.sha }}
+          path: src
+          fetch-depth: 1
+
+      - name: Download & Install oneAPI
+        working-directory: src
+        shell: bash
+        run: |
+          scripts/install-oneapi.bat $WINDOWS_DLE_URL $WINDOWS_DPCPP_MKL
+          scripts/install-oneapi.bat $WINDOWS_ONEDNN_URL $WINDOWS_DNNL
+
+      - name: Install Level Zero SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "${{ env.LEVEL_ZERO_SDK_URL }}" -OutFile "level-zero-win-sdk.zip"
+          Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
+          "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build llama-server (SYCL, FP16)
+        working-directory: src
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          cmake -G "Ninja" -B build ^
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_CPU=ON -DGGML_SYCL=ON -DGGML_SYCL_F16=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON
+          cmake --build build --target llama-server -j %NUMBER_OF_PROCESSORS%
+
+      - name: Pack runtime DLLs + binaries
+        working-directory: src
+        shell: bash
+        run: |
+          cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_sycl_blas.6.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_core.3.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_def.3.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_avx2.3.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_tbb_thread.3.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_intel_thread.3.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/libimalloc.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_adapter_level_zero.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_adapter_level_zero_v2.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_loader_shared.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_win_proxy_loader.dll" ./build/bin
+          ZE_LOADER_DLL=$(find "${{ env.ONEAPI_ROOT }}" "$LEVEL_ZERO_V1_SDK_PATH" -iname ze_loader.dll -print -quit 2>/dev/null || true)
+          [ -n "$ZE_LOADER_DLL" ] && cp "$ZE_LOADER_DLL" ./build/bin || echo "ze_loader.dll not found, relying on system driver"
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/sycl9.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/svml_dispmd.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/libmmd.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/libiomp5md.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/sycl-ls.exe" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/dnnl/latest/bin/dnnl.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/tbb/latest/bin/tbb12.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/tcm/latest/bin/tcm.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/tcm/latest/bin/libhwloc-15.dll" ./build/bin
+          cp "${{ env.ONEAPI_ROOT }}/umf/latest/bin/umf.dll" ./build/bin
+          7z a -snl llama-bin-win-sycl-fp16-x64.zip ./build/bin/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-win-sycl-fp16-${{ needs.check.outputs.sha }}
+          path: src/llama-bin-win-sycl-fp16-x64.zip
+          archive: false
+
+      - name: Remember built sha
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "${{ needs.check.outputs.sha }}" > .sycl-fp16-last-sha
+          git add .sycl-fp16-last-sha
+          git commit -m "sycl-fp16: built ${{ needs.check.outputs.sha }}" || true
+          git push
