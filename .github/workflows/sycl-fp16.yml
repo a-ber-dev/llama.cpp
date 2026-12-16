@@ -89,6 +89,7 @@ jobs:
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_NATIVE=OFF ^
             -DGGML_CPU=ON -DGGML_SYCL=ON -DGGML_SYCL_F16=${{ matrix.f16 }} ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON
