@@ -38,7 +38,7 @@ jobs:
       - name: Resolve latest upstream release
         id: c
         run: |
-          set -euo pipefail
+          set -uo pipefail
           # newest published upstream release whose tag is bNNNNN; pre-releases count,
           # because upstream marks all bNNNNN builds as pre-releases: releases/latest
           # returns the stable version tag (v1.2.0) instead, and git tags show up in
@@ -359,27 +359,29 @@ jobs:
           TAG: ${{ needs.check.outputs.tag }}
           SHA: ${{ needs.check.outputs.sha }}
         run: |
-          set -euo pipefail
-          remote_sha() { git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '{print $1}' | tail -n1; }
-          CUR=$(remote_sha || true)
+          set -uo pipefail
+          # Create/verify the tag through the GitHub API (git push is unreliable here;
+          # -e would abort on an empty git ls-remote result when the tag does not exist)
+          API="repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"
+          CUR=$(gh api "$API" --jq .object.sha 2>/dev/null || true)
+          echo "before: $TAG on fork = '${CUR:-none}' (expected $SHA)"
           if [ "$CUR" = "$SHA" ]; then
-            echo "tag $TAG already exists on fork at $SHA"
             exit 0
           fi
           if [ -n "$CUR" ] && [ "$CUR" != "$SHA" ]; then
             echo "::error::fork tag $TAG points to $CUR, expected $SHA"
             exit 1
           fi
-          git fetch --no-tags "https://github.com/$UPSTREAM" "refs/tags/$TAG"
-          git tag -f "$TAG" "$SHA"
-          if ! git push origin "refs/tags/$TAG:refs/tags/$TAG"; then
-            echo "git push of the tag failed, creating it through the GitHub API"
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" --method POST -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null
-          fi
-          CUR=$(remote_sha || true)
-          echo "fork tag $TAG -> $CUR (expected $SHA)"
+          OUT=$(gh api "repos/$GITHUB_REPOSITORY/git/refs" --method POST \
+            -f "ref=refs/tags/$TAG" -f "sha=$SHA" 2>&1) || {
+            echo "API create ref failed: $OUT"
+            echo "::error::cannot create tag $TAG at $SHA in fork"
+            exit 1
+          }
+          CUR=$(gh api "$API" --jq .object.sha 2>/dev/null || true)
+          echo "after: $TAG on fork = '${CUR:-none}'"
           if [ "$CUR" != "$SHA" ]; then
-            echo "::error::tag $TAG is missing or wrong on the fork"
+            echo "::error::tag $TAG verification failed"
             exit 1
           fi
 
