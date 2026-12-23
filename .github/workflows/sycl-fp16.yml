@@ -363,7 +363,8 @@ jobs:
           # Create/verify the tag through the GitHub API (git push is unreliable here;
           # -e would abort on an empty git ls-remote result when the tag does not exist)
           API="repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"
-          CUR=$(gh api "$API" --jq .object.sha 2>/dev/null || true)
+          get_tag_sha() { gh api "$API" --jq '.object.sha // empty' 2>/dev/null | grep -E '^[0-9a-f]{40}$' || true; }
+          CUR=$(get_tag_sha)
           echo "before: $TAG on fork = '${CUR:-none}' (expected $SHA)"
           if [ "$CUR" = "$SHA" ]; then
             exit 0
@@ -378,7 +379,7 @@ jobs:
             echo "::error::cannot create tag $TAG at $SHA in fork"
             exit 1
           }
-          CUR=$(gh api "$API" --jq .object.sha 2>/dev/null || true)
+          CUR=$(get_tag_sha)
           echo "after: $TAG on fork = '${CUR:-none}'"
           if [ "$CUR" != "$SHA" ]; then
             echo "::error::tag $TAG verification failed"
