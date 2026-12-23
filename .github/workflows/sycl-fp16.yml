@@ -52,6 +52,14 @@ jobs:
               | awk '{print $2}' | sed 's|^refs/tags/||' \
               | grep -E '^b[0-9]+$' | sed 's/^b//' | sort -n | tail -n1 | sed 's/^/b/')
           fi
+          # if the tag came from the ls-remote fallback, its release may not be published yet:
+          # step back a few numbers until one has a published release (the notes API needs it)
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if gh api "repos/$UPSTREAM/releases/tags/$TAG" >/dev/null 2>&1; then break; fi
+            N=${TAG#b}
+            if [ "$N" -le 1 ]; then break; fi
+            TAG="b$((N - 1))"
+          done
           if ! [[ "$TAG" =~ ^b[0-9]+$ ]]; then
             echo "::error::cannot resolve upstream release tag ('$TAG')"
             exit 1
@@ -346,20 +354,34 @@ jobs:
           echo "title: $TITLE prerelease: $PRERELEASE"
           head -n 12 release-notes.md
 
-      - name: Fetch upstream tag into fork
+      - name: Ensure tag exists on fork at the upstream commit
         env:
           TAG: ${{ needs.check.outputs.tag }}
           SHA: ${{ needs.check.outputs.sha }}
         run: |
           set -euo pipefail
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "tag $TAG already present locally: $(git rev-parse "refs/tags/$TAG")"
-          else
-            git fetch --no-tags "https://github.com/$UPSTREAM" "refs/tags/$TAG"
-            git tag "$TAG" "$SHA"
-            echo "tag $TAG created locally: $(git rev-parse "refs/tags/$TAG")"
+          remote_sha() { git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '{print $1}' | tail -n1; }
+          CUR=$(remote_sha || true)
+          if [ "$CUR" = "$SHA" ]; then
+            echo "tag $TAG already exists on fork at $SHA"
+            exit 0
           fi
-          git push origin "refs/tags/$TAG:refs/tags/$TAG" || echo "tag already on origin"
+          if [ -n "$CUR" ] && [ "$CUR" != "$SHA" ]; then
+            echo "::error::fork tag $TAG points to $CUR, expected $SHA"
+            exit 1
+          fi
+          git fetch --no-tags "https://github.com/$UPSTREAM" "refs/tags/$TAG"
+          git tag -f "$TAG" "$SHA"
+          if ! git push origin "refs/tags/$TAG:refs/tags/$TAG"; then
+            echo "git push of the tag failed, creating it through the GitHub API"
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" --method POST -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null
+          fi
+          CUR=$(remote_sha || true)
+          echo "fork tag $TAG -> $CUR (expected $SHA)"
+          if [ "$CUR" != "$SHA" ]; then
+            echo "::error::tag $TAG is missing or wrong on the fork"
+            exit 1
+          fi
 
       - name: Create or update fork release
         env:
@@ -368,18 +390,22 @@ jobs:
           set -euo pipefail
           ASSET="llama-${TAG}-bin-win-sycl-fp16-x64.zip"
           TITLE=$(cat release-title.txt)
-          PRERELEASE=$(cat release-prerelease.txt 2>/dev/null || echo false)
-          EXTRA=()
-          if [ "$PRERELEASE" = "true" ]; then
-            EXTRA+=(--prerelease)
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "release/$ASSET" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md "${EXTRA[@]}"
+          PRE=$(cat release-prerelease.txt 2>/dev/null || echo false)
+          if [ "$PRE" = "true" ]; then PRE_BOOL=true; else PRE_BOOL=false; fi
+          BODY=$(cat release-notes.md)
+          echo "release: TAG=$TAG TITLE=$TITLE PRERELEASE=$PRE_BOOL"
+          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id 2>/dev/null || true)
+          if [ -z "$REL_ID" ]; then
+            echo "creating release $TAG"
+            REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
+              -f "tag_name=$TAG" -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -F "draft=false" -f "body=$BODY" --jq .id)
           else
-            gh release create "$TAG" "release/$ASSET" --verify-tag --title "$TITLE" --notes-file release-notes.md "${EXTRA[@]}"
+            echo "updating release $TAG (id $REL_ID)"
+            gh api "repos/$GITHUB_REPOSITORY/releases/$REL_ID" --method PATCH \
+              -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -f "body=$BODY" >/dev/null
           fi
-          gh release view "$TAG" --json tagName,name,assets --jq '{tag:.tagName,name:.name,assets:[.assets[].name]}'
+          gh release upload "$TAG" "release/$ASSET" --clobber
+          gh release view "$TAG" --json tagName,name,isPrerelease,assets --jq '{tag:.tagName,name:.name,prerelease:.isPrerelease,assets:[.assets[].name]}'
 
       - name: Remember built release tag
         env:
