@@ -7,7 +7,8 @@ name: Build Windows SYCL fp16 (on upstream release)
 
 on:
   schedule:
-    - cron: '0 4 * * *'
+    # off the top of the hour: GitHub delays or drops scheduled runs at :00 under load
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -38,10 +39,15 @@ jobs:
         id: c
         run: |
           set -euo pipefail
-          # latest published (non-draft, non-prerelease) release of upstream llama.cpp
-          TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name 2>/dev/null || true)
+          # newest published upstream release whose tag is bNNNNN; pre-releases count,
+          # because upstream marks all bNNNNN builds as pre-releases: releases/latest
+          # returns the stable version tag (v1.2.0) instead, and git tags show up in
+          # ls-remote before the matching release is published
+          TAG=$(gh api "repos/$UPSTREAM/releases?per_page=100" \
+            --jq '[.[] | select(.draft | not) | .tag_name | select(test("^b[0-9]+$"))] | map(ltrimstr("b") | tonumber) | max | if . == null then "" else "b" + tostring end' \
+            2>/dev/null || true)
           if ! [[ "$TAG" =~ ^b[0-9]+$ ]]; then
-            echo "releases/latest unavailable (got '$TAG'), falling back to the highest bNNNNN tag"
+            echo "upstream releases API unavailable (got '$TAG'), falling back to the highest bNNNNN git tag"
             TAG=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM" 'refs/tags/b*' \
               | awk '{print $2}' | sed 's|^refs/tags/||' \
               | grep -E '^b[0-9]+$' | sed 's/^b//' | sort -n | tail -n1 | sed 's/^/b/')
@@ -303,6 +309,43 @@ jobs:
           unzip -l "release/$ASSET" | tail -n 1
           ls -l release
 
+      - name: Compose release notes (upstream body + fp16 note)
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # upstream release metadata: one retry, then fall back to a plain description
+          if ! gh api "repos/$UPSTREAM/releases/tags/$TAG" > upstream-release.json 2>/dev/null; then
+            sleep 30
+            gh api "repos/$UPSTREAM/releases/tags/$TAG" > upstream-release.json 2>/dev/null || rm -f upstream-release.json
+          fi
+          if [ -s upstream-release.json ]; then
+            TITLE=$(jq -r '.name // empty' upstream-release.json)
+            PRERELEASE=$(jq -r '.prerelease // false' upstream-release.json)
+            BODY=$(jq -r '.body // empty' upstream-release.json)
+          else
+            echo "upstream release notes for $TAG are not available yet"
+            TITLE="$TAG"
+            PRERELEASE=false
+            BODY="Upstream release notes were not available at build time: https://github.com/$UPSTREAM/releases/tag/$TAG"
+          fi
+          [ -n "$TITLE" ] || TITLE="$TAG"
+          echo "$TITLE" > release-title.txt
+          echo "$PRERELEASE" > release-prerelease.txt
+          {
+            echo "> **Windows x64 SYCL fp16 build (unofficial)**"
+            echo ">"
+            echo "> Built from upstream tag \`$TAG\` (commit \`$SHA\`) with \`GGML_SYCL_F16=ON\` (FP16)."
+            echo "> Package layout matches upstream \`llama-$TAG-bin-win-sycl-x64.zip\`: complete Windows toolset (llama-server with embedded web UI, llama-cli, llama-bench, ..., all \`ggml-cpu-*\` variants) plus \`ggml-sycl.dll\` compiled with FP16 and the oneAPI runtime DLLs."
+            echo "> Measured on Arc A770 (SYCL, fp16 vs fp32, same commit): prefill ~2.9x faster, decode on par, perplexity within noise (KLD ~0.003 vs ~0.001 run-to-run)."
+            echo "> Upstream release with the original notes: https://github.com/$UPSTREAM/releases/tag/$TAG"
+            echo ""
+            printf '%s\n' "$BODY"
+          } > release-notes.md
+          echo "title: $TITLE prerelease: $PRERELEASE"
+          head -n 12 release-notes.md
+
       - name: Fetch upstream tag into fork
         env:
           TAG: ${{ needs.check.outputs.tag }}
@@ -318,29 +361,6 @@ jobs:
           fi
           git push origin "refs/tags/$TAG:refs/tags/$TAG" || echo "tag already on origin"
 
-      - name: Compose release notes (upstream body + fp16 note)
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-          SHA: ${{ needs.check.outputs.sha }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$UPSTREAM/releases/tags/$TAG" > upstream-release.json
-          TITLE=$(jq -r '.name // empty' upstream-release.json)
-          [ -n "$TITLE" ] || TITLE="$TAG"
-          echo "$TITLE" > release-title.txt
-          {
-            echo "> **Windows x64 SYCL fp16 build (unofficial)**"
-            echo ">"
-            echo "> Built from upstream tag \`$TAG\` (commit \`$SHA\`) with \`GGML_SYCL_F16=ON\` (FP16)."
-            echo "> Package layout matches upstream \`llama-$TAG-bin-win-sycl-x64.zip\`: complete Windows toolset (llama-server with embedded web UI, llama-cli, llama-bench, ..., all \`ggml-cpu-*\` variants) plus \`ggml-sycl.dll\` compiled with FP16 and the oneAPI runtime DLLs."
-            echo "> Measured on Arc A770 (SYCL, fp16 vs fp32, same commit): prefill ~2.9x faster, decode on par, perplexity within noise (KLD ~0.003 vs ~0.001 run-to-run)."
-            echo "> Upstream release with the original notes: https://github.com/$UPSTREAM/releases/tag/$TAG"
-            echo ""
-            jq -r '.body // empty' upstream-release.json
-          } > release-notes.md
-          echo "title: $(cat release-title.txt)"
-          head -n 12 release-notes.md
-
       - name: Create or update fork release
         env:
           TAG: ${{ needs.check.outputs.tag }}
@@ -348,11 +368,16 @@ jobs:
           set -euo pipefail
           ASSET="llama-${TAG}-bin-win-sycl-fp16-x64.zip"
           TITLE=$(cat release-title.txt)
+          PRERELEASE=$(cat release-prerelease.txt 2>/dev/null || echo false)
+          EXTRA=()
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA+=(--prerelease)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "release/$ASSET" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md "${EXTRA[@]}"
           else
-            gh release create "$TAG" "release/$ASSET" --verify-tag --title "$TITLE" --notes-file release-notes.md
+            gh release create "$TAG" "release/$ASSET" --verify-tag --title "$TITLE" --notes-file release-notes.md "${EXTRA[@]}"
           fi
           gh release view "$TAG" --json tagName,name,assets --jq '{tag:.tagName,name:.name,assets:[.assets[].name]}'
 
