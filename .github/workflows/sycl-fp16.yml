@@ -12,7 +12,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 concurrency:
   group: sycl-fp16-release
@@ -277,6 +278,8 @@ jobs:
     needs: [check, windows-cpu, windows-sycl-fp16]
     if: ${{ !cancelled() && (needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch') && needs.windows-cpu.result == 'success' && needs.windows-sycl-fp16.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout own fork
         uses: actions/checkout@v6
@@ -353,17 +356,15 @@ jobs:
           } > release-notes.md
           echo "title: $TITLE prerelease: $PRERELEASE"
           head -n 12 release-notes.md
-
       - name: Ensure tag exists on fork at the upstream commit
         env:
           TAG: ${{ needs.check.outputs.tag }}
           SHA: ${{ needs.check.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          # Create/verify the tag through the GitHub API (git push is unreliable here;
-          # -e would abort on an empty git ls-remote result when the tag does not exist)
-          API="repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"
-          get_tag_sha() { gh api "$API" --jq '.object.sha // empty' 2>/dev/null | grep -E '^[0-9a-f]{40}$' || true; }
+          # read tag from the public fork anonymously (no token needed)
+          get_tag_sha() { git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" | awk '{print $1}' | grep -E '^[0-9a-f]{40}$' || true; }
           CUR=$(get_tag_sha)
           echo "before: $TAG on fork = '${CUR:-none}' (expected $SHA)"
           if [ "$CUR" = "$SHA" ]; then
@@ -373,12 +374,18 @@ jobs:
             echo "::error::fork tag $TAG points to $CUR, expected $SHA"
             exit 1
           fi
-          OUT=$(gh api "repos/$GITHUB_REPOSITORY/git/refs" --method POST \
-            -f "ref=refs/tags/$TAG" -f "sha=$SHA" 2>&1) || {
-            echo "API create ref failed: $OUT"
-            echo "::error::cannot create tag $TAG at $SHA in fork"
-            exit 1
-          }
+          git fetch --no-tags "https://github.com/$UPSTREAM" "refs/tags/$TAG"
+          git tag -f "$TAG" "$SHA"
+          PUSH_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if ! PUSH_OUT=$(git push "$PUSH_URL" "refs/tags/$TAG:refs/tags/$TAG" 2>&1); then
+            echo "git push failed: $PUSH_OUT"
+            API_OUT=$(gh api "repos/$GITHUB_REPOSITORY/git/refs" --method POST \
+              -f "ref=refs/tags/$TAG" -f "sha=$SHA" 2>&1) || {
+              echo "API create ref failed: $API_OUT"
+              echo "::error::cannot create tag $TAG at $SHA in fork"
+              exit 1
+            }
+          fi
           CUR=$(get_tag_sha)
           echo "after: $TAG on fork = '${CUR:-none}'"
           if [ "$CUR" != "$SHA" ]; then
