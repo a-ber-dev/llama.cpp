@@ -1,29 +1,30 @@
 name: Build Windows SYCL fp16 (on upstream release)
 
-# Runs once a day: if ggml-org/llama.cpp published a new release (tag bNNNNN),
-# check out that tag with full history, build the official-format Windows
-# package with GGML_SYCL_F16=ON, and publish a GitHub Release in this fork
-# with the upstream release notes copied verbatim plus the fp16 asset.
+# Daily check for a new published bNNNNN release in ggml-org/llama.cpp.
+# Builds the Windows SYCL fp16 package at that exact tag and uploads it as
+# a workflow artifact named after the upstream release version.
 
 on:
   schedule:
-    # off the top of the hour: GitHub delays or drops scheduled runs at :00 under load
+    # off the top of the hour: GitHub delays or drops scheduled runs at :00
     - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
-  contents: read
-  actions: read
+  contents: write
 
 concurrency:
   group: sycl-fp16-release
   cancel-in-progress: false
 
 env:
-  GH_TOKEN: ${{ github.token }}
   UPSTREAM: ggml-org/llama.cpp
-  # identical to upstream release.yml
-  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+  WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
+  WINDOWS_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
+  WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel
+  WINDOWS_DNNL: intel.oneapi.win.dnnl
+  LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
+  ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
 
 jobs:
   check:
@@ -33,175 +34,56 @@ jobs:
       sha: ${{ steps.c.outputs.sha }}
       changed: ${{ steps.c.outputs.changed }}
     steps:
-      - name: Checkout own fork (state file .sycl-fp16-last-tag)
-        uses: actions/checkout@v6
-
-      - name: Resolve latest upstream release
-        id: c
+      - uses: actions/checkout@v6
+      - id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          # newest published upstream release whose tag is bNNNNN; pre-releases count,
-          # because upstream marks all bNNNNN builds as pre-releases: releases/latest
-          # returns the stable version tag (v1.2.0) instead, and git tags show up in
-          # ls-remote before the matching release is published
+          # newest published upstream release whose tag is bNNNNN (pre-releases count)
           TAG=$(gh api "repos/$UPSTREAM/releases?per_page=100" \
             --jq '[.[] | select(.draft | not) | .tag_name | select(test("^b[0-9]+$"))] | map(ltrimstr("b") | tonumber) | max | if . == null then "" else "b" + tostring end' \
             2>/dev/null || true)
           if ! [[ "$TAG" =~ ^b[0-9]+$ ]]; then
-            echo "upstream releases API unavailable (got '$TAG'), falling back to the highest bNNNNN git tag"
-            TAG=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM" 'refs/tags/b*' \
-              | awk '{print $2}' | sed 's|^refs/tags/||' \
-              | grep -E '^b[0-9]+$' | sed 's/^b//' | sort -n | tail -n1 | sed 's/^/b/')
-          fi
-          # if the tag came from the ls-remote fallback, its release may not be published yet:
-          # step back a few numbers until one has a published release (the notes API needs it)
-          for _ in 1 2 3 4 5 6 7 8 9 10; do
-            if gh api "repos/$UPSTREAM/releases/tags/$TAG" >/dev/null 2>&1; then break; fi
-            N=${TAG#b}
-            if [ "$N" -le 1 ]; then break; fi
-            TAG="b$((N - 1))"
-          done
-          if ! [[ "$TAG" =~ ^b[0-9]+$ ]]; then
             echo "::error::cannot resolve upstream release tag ('$TAG')"
             exit 1
           fi
-          # commit the tag points to (peels annotated tags)
+          # commit the tag points to (lightweight tags need only one ref)
           SHA=$(git ls-remote "https://github.com/$UPSTREAM" "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '{print $1}' | tail -n1)
           if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::bad sha for $TAG ('$SHA')"
+            echo "::error::bad upstream sha for $TAG ('$SHA')"
             exit 1
           fi
           LAST=$(cat .sycl-fp16-last-tag 2>/dev/null || true)
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            HAS_RELEASE=true
+          echo "upstream release=$TAG sha=$SHA last built=$LAST"
+          if [ "$TAG" != "$LAST" ]; then
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           else
-            HAS_RELEASE=false
+            echo "tag=$LAST" >> "$GITHUB_OUTPUT"
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "upstream release=$TAG sha=$SHA last built=$LAST fork has release=$HAS_RELEASE"
-          CHANGED=false
-          if [ "$TAG" != "$LAST" ] && [ "$HAS_RELEASE" = "false" ]; then
-            CHANGED=true
-          fi
-          {
-            echo "tag=$TAG"
-            echo "sha=$SHA"
-            echo "changed=$CHANGED"
-          } >> "$GITHUB_OUTPUT"
 
-  # web UI dist, embedded into llama-server by the windows-cpu build
-  ui-build:
+  build:
     needs: check
     if: ${{ needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-26.04-arm
-    steps:
-      - name: Clone upstream at release tag
-        uses: actions/checkout@v6
-        with:
-          repository: ggml-org/llama.cpp
-          ref: refs/tags/${{ needs.check.outputs.tag }}
-          fetch-depth: 1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - name: Install dependencies
-        working-directory: ui/apps/chat
-        run: npm ci
-
-      - name: Build web UI
-        working-directory: ui/apps/chat
-        env:
-          LLAMA_BUILD_NUMBER: ${{ needs.check.outputs.tag }}
-        run: npm run build
-
-      - name: Upload built UI
-        uses: actions/upload-artifact@v7
-        with:
-          name: llama-ui.zip
-          path: ui/apps/chat/dist/
-          retention-days: 1
-
-  # full Windows toolset: llama-server (with embedded UI), llama-cli, llama-bench,
-  # llama-perplexity, ... + ggml-cpu and all ggml-cpu-* variant DLLs
-  windows-cpu:
-    needs: [check, ui-build]
-    if: ${{ needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 240
-    steps:
-      - name: Clone upstream at release tag (full history, so build number equals tag number)
-        uses: actions/checkout@v6
-        with:
-          repository: ggml-org/llama.cpp
-          ref: refs/tags/${{ needs.check.outputs.tag }}
-          fetch-depth: 0
-
-      - name: Download built web UI
-        uses: actions/download-artifact@v8
-        with:
-          name: llama-ui.zip
-          path: ui/apps/chat/dist
-
-      - name: Install Ninja
-        run: choco install ninja
-
-      - name: Install LLVM
-        run: |
-          choco install llvm --version=22.1.8
-          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
-
-      - name: Build full Windows toolset
-        shell: cmd
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-          cmake -S . -B build -G "Ninja Multi-Config" ^
-            -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
-            -DLLAMA_BUILD_BORINGSSL=ON ^
-            -DGGML_NATIVE=OFF ^
-            -DGGML_BACKEND_DL=ON ^
-            -DGGML_CPU_ALL_VARIANTS=ON ^
-            -DGGML_OPENMP=ON ^
-            -DGGML_OPENMP_FETCH=ON ^
-            ${{ env.CMAKE_ARGS }}
-          cmake --build build --config Release
-
-      - name: Pack toolset package
-        run: 7z a -snl llama-bin-win-cpu-x64.zip .\build\bin\Release\*
-
-      - name: Upload toolset package
-        uses: actions/upload-artifact@v7
-        with:
-          path: llama-bin-win-cpu-x64.zip
-          archive: false
-
-  # ggml-sycl.dll built with FP16 + oneAPI runtime DLLs (mirrors upstream windows-sycl)
-  windows-sycl-fp16:
-    needs: [check]
-    if: ${{ needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: windows-2022
-    timeout-minutes: 180
-    defaults:
-      run:
-        shell: bash
-    env:
-      WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
-      WINDOWS_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
-      WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel
-      WINDOWS_DNNL: intel.oneapi.win.dnnl
-      LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
-      ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
     steps:
-      - name: Clone upstream at release tag
+      - name: Checkout own fork (for the state file)
+        uses: actions/checkout@v6
+
+      - name: Clone upstream llama.cpp at release tag (full history for build number)
         uses: actions/checkout@v6
         with:
           repository: ggml-org/llama.cpp
           ref: refs/tags/${{ needs.check.outputs.tag }}
+          path: src
           fetch-depth: 0
 
       - name: Download & Install oneAPI
+        working-directory: src
         shell: bash
         run: |
           scripts/install-oneapi.bat $WINDOWS_DLE_URL $WINDOWS_DPCPP_MKL
@@ -214,23 +96,25 @@ jobs:
           Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
           "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Build ggml-sycl (GGML_SYCL_F16=ON)
+      - name: Build llama-server + llama-perplexity + llama-bench (SYCL fp16)
+        working-directory: src
         shell: cmd
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
           cmake -G "Ninja" -B build ^
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
             -DCMAKE_BUILD_TYPE=Release ^
-            -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON ^
-            -DGGML_CPU=OFF -DGGML_SYCL=ON -DGGML_SYCL_F16=ON ^
+            -DBUILD_SHARED_LIBS=ON ^
             -DGGML_NATIVE=OFF ^
-            -DLLAMA_BUILD_BORINGSSL=ON
-          cmake --build build --target ggml-sycl -j %NUMBER_OF_PROCESSORS%
+            -DGGML_CPU=ON -DGGML_SYCL=ON -DGGML_SYCL_F16=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON
+          cmake --build build --target llama-server llama-perplexity llama-bench -j %NUMBER_OF_PROCESSORS%
 
-      - name: Pack SYCL package
-        id: pack_artifacts
+      - name: Pack runtime DLLs + binaries
+        working-directory: src
+        shell: bash
         run: |
-          echo "cp oneAPI runtime dll files to ./build/bin"
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_sycl_blas.6.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_core.3.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_def.3.dll" ./build/bin
@@ -238,197 +122,43 @@ jobs:
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_tbb_thread.3.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_intel_thread.3.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/libimalloc.dll" ./build/bin
-
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_adapter_level_zero.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_adapter_level_zero_v2.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_loader_shared.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/ur_win_proxy_loader.dll" ./build/bin
           ZE_LOADER_DLL=$(find "${{ env.ONEAPI_ROOT }}" "$LEVEL_ZERO_V1_SDK_PATH" -iname ze_loader.dll -print -quit 2>/dev/null || true)
-          if [ -n "$ZE_LOADER_DLL" ]; then
-            echo "Using Level Zero loader: $ZE_LOADER_DLL"
-            cp "$ZE_LOADER_DLL" ./build/bin
-          else
-            echo "Level Zero loader DLL not found in oneAPI or SDK; relying on system driver/runtime"
-          fi
-
+          [ -n "$ZE_LOADER_DLL" ] && cp "$ZE_LOADER_DLL" ./build/bin || echo "ze_loader.dll not found, relying on system driver"
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/sycl9.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/svml_dispmd.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/libmmd.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/libiomp5md.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/compiler/latest/bin/sycl-ls.exe" ./build/bin
-
           cp "${{ env.ONEAPI_ROOT }}/dnnl/latest/bin/dnnl.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/tbb/latest/bin/tbb12.dll" ./build/bin
-
           cp "${{ env.ONEAPI_ROOT }}/tcm/latest/bin/tcm.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/tcm/latest/bin/libhwloc-15.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/umf/latest/bin/umf.dll" ./build/bin
+          7z a -snl "llama-${{ needs.check.outputs.tag }}-bin-win-sycl-fp16-x64.zip" ./build/bin/*
+          echo "=== version in built binary ==="
+          ./build/bin/llama-server.exe --version 2>&1 || true
 
-          echo "cp oneAPI runtime dll files to ./build/bin done"
-          7z a -snl llama-bin-win-sycl-x64.zip ./build/bin/*
-
-      - name: Upload SYCL package
+      - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          path: llama-bin-win-sycl-x64.zip
+          name: llama-${{ needs.check.outputs.tag }}-bin-win-sycl-fp16-x64.zip
+          path: src/llama-${{ needs.check.outputs.tag }}-bin-win-sycl-fp16-x64.zip
           archive: false
 
-  # merge toolset + SYCL backend into one official-format archive, create fork Release
-  release:
-    needs: [check, windows-cpu, windows-sycl-fp16]
-    if: ${{ !cancelled() && (needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch') && needs.windows-cpu.result == 'success' && needs.windows-sycl-fp16.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout own fork
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Download toolset package
-        uses: actions/download-artifact@v8
-        with:
-          name: llama-bin-win-cpu-x64.zip
-          path: artifact
-          skip-decompress: true
-
-      - name: Download SYCL package
-        uses: actions/download-artifact@v8
-        with:
-          name: llama-bin-win-sycl-x64.zip
-          path: artifact
-          skip-decompress: true
-
-      - name: Merge toolset into SYCL package
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-        run: |
-          set -euo pipefail
-          ls -l artifact
-          ASSET="llama-${TAG}-bin-win-sycl-fp16-x64.zip"
-          mkdir -p release
-          tmp=$(mktemp -d)
-          unzip -q artifact/llama-bin-win-cpu-x64.zip -d "$tmp"
-          echo "toolset files: $(find "$tmp" -type f | wc -l)"
-          # inject the complete toolset: llama-server with embedded UI, ggml-cpu variants, runtime
-          ZIP_ABS="$PWD/artifact/llama-bin-win-sycl-x64.zip"
-          (cd "$tmp" && zip -q -r "$ZIP_ABS" .)
-          rm -rf "$tmp"
-          mv "$ZIP_ABS" "release/$ASSET"
-          echo "final package files: $(unzip -Z1 "release/$ASSET" | grep -v '/$' | wc -l)"
-          unzip -l "release/$ASSET" | tail -n 1
-          ls -l release
-
-      - name: Compose release notes (upstream body + fp16 note)
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-          SHA: ${{ needs.check.outputs.sha }}
-        run: |
-          set -euo pipefail
-          # upstream release metadata: one retry, then fall back to a plain description
-          if ! gh api "repos/$UPSTREAM/releases/tags/$TAG" > upstream-release.json 2>/dev/null; then
-            sleep 30
-            gh api "repos/$UPSTREAM/releases/tags/$TAG" > upstream-release.json 2>/dev/null || rm -f upstream-release.json
-          fi
-          if [ -s upstream-release.json ]; then
-            TITLE=$(jq -r '.name // empty' upstream-release.json)
-            PRERELEASE=$(jq -r '.prerelease // false' upstream-release.json)
-            BODY=$(jq -r '.body // empty' upstream-release.json)
-          else
-            echo "upstream release notes for $TAG are not available yet"
-            TITLE="$TAG"
-            PRERELEASE=false
-            BODY="Upstream release notes were not available at build time: https://github.com/$UPSTREAM/releases/tag/$TAG"
-          fi
-          [ -n "$TITLE" ] || TITLE="$TAG"
-          echo "$TITLE" > release-title.txt
-          echo "$PRERELEASE" > release-prerelease.txt
-          {
-            echo "> **Windows x64 SYCL fp16 build (unofficial)**"
-            echo ">"
-            echo "> Built from upstream tag \`$TAG\` (commit \`$SHA\`) with \`GGML_SYCL_F16=ON\` (FP16)."
-            echo "> Package layout matches upstream \`llama-$TAG-bin-win-sycl-x64.zip\`: complete Windows toolset (llama-server with embedded web UI, llama-cli, llama-bench, ..., all \`ggml-cpu-*\` variants) plus \`ggml-sycl.dll\` compiled with FP16 and the oneAPI runtime DLLs."
-            echo "> Measured on Arc A770 (SYCL, fp16 vs fp32, same commit): prefill ~2.9x faster, decode on par, perplexity within noise (KLD ~0.003 vs ~0.001 run-to-run)."
-            echo "> Upstream release with the original notes: https://github.com/$UPSTREAM/releases/tag/$TAG"
-            echo ""
-            printf '%s\n' "$BODY"
-          } > release-notes.md
-          echo "title: $TITLE prerelease: $PRERELEASE"
-          head -n 12 release-notes.md
-      - name: Ensure tag exists on fork at the upstream commit
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-          SHA: ${{ needs.check.outputs.sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -uo pipefail
-          # read tag from the public fork anonymously (no token needed)
-          get_tag_sha() { git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG" | awk '{print $1}' | grep -E '^[0-9a-f]{40}$' || true; }
-          CUR=$(get_tag_sha)
-          echo "before: $TAG on fork = '${CUR:-none}' (expected $SHA)"
-          if [ "$CUR" = "$SHA" ]; then
-            exit 0
-          fi
-          if [ -n "$CUR" ] && [ "$CUR" != "$SHA" ]; then
-            echo "::error::fork tag $TAG points to $CUR, expected $SHA"
-            exit 1
-          fi
-          git fetch --no-tags "https://github.com/$UPSTREAM" "refs/tags/$TAG"
-          git tag -f "$TAG" "$SHA"
-          PUSH_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if ! PUSH_OUT=$(git push "$PUSH_URL" "refs/tags/$TAG:refs/tags/$TAG" 2>&1); then
-            echo "git push failed: $PUSH_OUT"
-            API_OUT=$(gh api "repos/$GITHUB_REPOSITORY/git/refs" --method POST \
-              -f "ref=refs/tags/$TAG" -f "sha=$SHA" 2>&1) || {
-              echo "API create ref failed: $API_OUT"
-              echo "::error::cannot create tag $TAG at $SHA in fork"
-              exit 1
-            }
-          fi
-          CUR=$(get_tag_sha)
-          echo "after: $TAG on fork = '${CUR:-none}'"
-          if [ "$CUR" != "$SHA" ]; then
-            echo "::error::tag $TAG verification failed"
-            exit 1
-          fi
-
-      - name: Create or update fork release
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-        run: |
-          set -euo pipefail
-          ASSET="llama-${TAG}-bin-win-sycl-fp16-x64.zip"
-          TITLE=$(cat release-title.txt)
-          PRE=$(cat release-prerelease.txt 2>/dev/null || echo false)
-          if [ "$PRE" = "true" ]; then PRE_BOOL=true; else PRE_BOOL=false; fi
-          BODY=$(cat release-notes.md)
-          echo "release: TAG=$TAG TITLE=$TITLE PRERELEASE=$PRE_BOOL"
-          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id 2>/dev/null || true)
-          if [ -z "$REL_ID" ]; then
-            echo "creating release $TAG"
-            REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
-              -f "tag_name=$TAG" -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -F "draft=false" -f "body=$BODY" --jq .id)
-          else
-            echo "updating release $TAG (id $REL_ID)"
-            gh api "repos/$GITHUB_REPOSITORY/releases/$REL_ID" --method PATCH \
-              -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -f "body=$BODY" >/dev/null
-          fi
-          gh release upload "$TAG" "release/$ASSET" --clobber
-          gh release view "$TAG" --json tagName,name,isPrerelease,assets --jq '{tag:.tagName,name:.name,prerelease:.isPrerelease,assets:[.assets[].name]}'
-
       - name: Remember built release tag
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
+        if: ${{ success() }}
         run: |
-          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          echo "$TAG" > .sycl-fp16-last-tag
+          echo "${{ needs.check.outputs.tag }}" > .sycl-fp16-last-tag
           git add .sycl-fp16-last-tag
           if git diff --cached --quiet; then
             echo "state unchanged"
             exit 0
           fi
-          git commit -m "sycl-fp16: built $TAG"
+          git commit -m "sycl-fp16: built ${{ needs.check.outputs.tag }}"
           git push || { git pull --rebase origin master && git push; }
