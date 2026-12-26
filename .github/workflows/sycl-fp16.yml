@@ -364,7 +364,6 @@ jobs:
           ASSET="llama-${TAG}-bin-win-sycl-fp16-x64.zip"
           TITLE=$(cat release-title.txt)
           PRE=$(cat release-prerelease.txt 2>/dev/null || echo false)
-          BODY=$(cat release-notes.md)
           HEAD_SHA=$(git rev-parse HEAD)
           echo "our tag=$REL_TAG at $HEAD_SHA, upstream=$TAG, asset=$ASSET"
           # create the tag on our master HEAD (this commit is in fork history, so bot push is allowed)
@@ -374,16 +373,27 @@ jobs:
             git tag "$REL_TAG" "$HEAD_SHA"
             git push origin "refs/tags/$REL_TAG:refs/tags/$REL_TAG"
           fi
-          # release via REST API (POST /releases works with GITHUB_TOKEN)
-          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$REL_TAG" --jq .id 2>/dev/null || true)
+          # jq builds valid JSON for the release body (avoids gh -f issues with long text/quotes)
           PRE_BOOL=false
           if [ "$PRE" = "true" ]; then PRE_BOOL=true; fi
+          jq -n --arg tag "$REL_TAG" --arg name "$TITLE" --arg body "$(cat release-notes.md)" --argjson pre "$PRE_BOOL" \
+            '{tag_name:$tag, name:$name, body:$body, draft:false, prerelease:$pre}' > release-payload.json
+          echo "release payload: $(wc -c < release-payload.json) bytes"
+          # gh api prints 404 JSON to stdout, so keep only numeric ids
+          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$REL_TAG" --jq '.id // empty' 2>/dev/null | grep -E '^[0-9]+$' || true)
           if [ -z "$REL_ID" ]; then
-            REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
-              -f "tag_name=$REL_TAG" -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -F "draft=false" -f "body=$BODY" --jq .id)
+            echo "creating release $REL_TAG"
+            OUT=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST --input release-payload.json --jq .id 2>&1) || {
+              echo "::error::POST /releases failed: $OUT"
+              exit 1
+            }
+            REL_ID="$OUT"
           else
-            gh api "repos/$GITHUB_REPOSITORY/releases/$REL_ID" --method PATCH \
-              -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -f "body=$BODY" >/dev/null
+            echo "updating release $REL_TAG (id $REL_ID)"
+            PATCH_PAYLOAD=$(jq '{name, body, prerelease, draft:false}' release-payload.json)
+            printf '%s\n' "$PATCH_PAYLOAD" > release-patch.json
+            gh api "repos/$GITHUB_REPOSITORY/releases/$REL_ID" --method PATCH --input release-patch.json >/dev/null
           fi
+          echo "release id=$REL_ID; uploading asset $ASSET"
           gh release upload "$REL_TAG" "release/$ASSET" --clobber
           gh release view "$REL_TAG" --json tagName,name,assets --jq '{tag:.tagName,name:.name,assets:[.assets[].name]}'
