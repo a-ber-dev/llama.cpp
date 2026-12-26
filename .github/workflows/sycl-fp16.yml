@@ -1,13 +1,13 @@
 name: Build Windows SYCL fp16 (on upstream release)
 
-# Runs once a day: if ggml-org/llama.cpp published a new release (tag bNNNNN),
-# check out that tag with full history, build the official-format Windows
-# package with GGML_SYCL_F16=ON, and publish a GitHub Release in this fork
-# with the upstream release notes copied verbatim plus the fp16 asset.
+# Once a day: check ggml-org/llama.cpp for a new published bNNNNN release,
+# build the full official-format Windows package with GGML_SYCL_F16=ON at that
+# exact upstream tag, and publish it as a Release in this fork under our own
+# release tag while the asset keeps the upstream version name.
 
 on:
   schedule:
-    # off the top of the hour: GitHub delays or drops scheduled runs at :00 under load
+    # off the top of the hour: GitHub delays or drops scheduled runs at :00
     - cron: '17 4 * * *'
   workflow_dispatch:
 
@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.c.outputs.tag }}
+      rel_tag: ${{ steps.c.outputs.rel_tag }}
       sha: ${{ steps.c.outputs.sha }}
       changed: ${{ steps.c.outputs.changed }}
     steps:
@@ -37,8 +38,6 @@ jobs:
 
       - name: Resolve latest upstream release
         id: c
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           # newest published upstream release whose tag is bNNNNN; pre-releases count,
@@ -58,13 +57,17 @@ jobs:
             exit 1
           fi
           LAST=$(cat .sycl-fp16-last-tag 2>/dev/null || true)
-          echo "upstream release=$TAG sha=$SHA last built=$LAST"
+          # our own release tag: a counter of builds in this fork, independent of upstream numbering
+          N=$(git log --format=%s --grep='^sycl-fp16: built ' | wc -l)
+          REL_TAG="sycl-fp16-r$((N + 1))"
+          echo "upstream release=$TAG sha=$SHA last built=$LAST our release=$REL_TAG"
           if [ "$TAG" != "$LAST" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "rel_tag=$REL_TAG" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
   # web UI dist, embedded into llama-server by the windows-cpu build
@@ -106,6 +109,7 @@ jobs:
   # full Windows toolset: llama-server (with embedded UI), llama-cli, llama-bench,
   # llama-perplexity, ... + ggml-cpu and all ggml-cpu-* variant DLLs
   windows-cpu:
+    name: windows-cpu / ${{ matrix.arch }}
     needs: [check, ui-build]
     if: ${{ needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: windows-2025-vs2026
@@ -209,7 +213,7 @@ jobs:
       - name: Pack SYCL package
         id: pack_artifacts
         run: |
-          echo "cp oneAPI runtime dll files to ./build/bin"
+          echo "cp oneAPI running time dll files to ./build/bin"
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_sycl_blas.6.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_core.3.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/mkl/latest/bin/mkl_def.3.dll" ./build/bin
@@ -243,7 +247,7 @@ jobs:
           cp "${{ env.ONEAPI_ROOT }}/tcm/latest/bin/libhwloc-15.dll" ./build/bin
           cp "${{ env.ONEAPI_ROOT }}/umf/latest/bin/umf.dll" ./build/bin
 
-          echo "cp oneAPI runtime dll files to ./build/bin done"
+          echo "cp oneAPI running time dll files to ./build/bin done"
           7z a -snl llama-bin-win-sycl-x64.zip ./build/bin/*
 
       - name: Upload SYCL package
@@ -252,14 +256,18 @@ jobs:
           path: llama-bin-win-sycl-x64.zip
           archive: false
 
-  # merge the verified upstream toolset + FP16 SYCL backend into one official-format package
+  # merge toolset + SYCL backend into one official-format archive,
+  # publish a Release under our own tag with the upstream version in the asset name
   package:
     needs: [check, windows-cpu, windows-sycl-fp16]
     if: ${{ !cancelled() && (needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch') && needs.windows-cpu.result == 'success' && needs.windows-sycl-fp16.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout own fork (for the state file)
+      - name: Checkout own fork
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
       - name: Download toolset package
         uses: actions/download-artifact@v8
         with:
@@ -294,17 +302,46 @@ jobs:
           unzip -l "release/$ASSET" | tail -n 1
           ls -l release
 
-      - name: Upload release-named artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: llama-${{ needs.check.outputs.tag }}-bin-win-sycl-fp16-x64.zip
-          path: release/llama-${{ needs.check.outputs.tag }}-bin-win-sycl-fp16-x64.zip
-          archive: false
-          retention-days: 90
-
-      - name: Remember built release tag
+      - name: Compose release notes (upstream body + fp16 note)
         env:
           TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
+          REL_TAG: ${{ needs.check.outputs.rel_tag }}
+        run: |
+          set -euo pipefail
+          # upstream release metadata: one retry, then fall back to a plain description
+          if ! gh api "repos/$UPSTREAM/releases/tags/$TAG" > upstream-release.json 2>/dev/null; then
+            sleep 30
+            gh api "repos/$UPSTREAM/releases/tags/$TAG" > upstream-release.json 2>/dev/null || rm -f upstream-release.json
+          fi
+          if [ -s upstream-release.json ]; then
+            TITLE="$REL_TAG (upstream $TAG, SYCL fp16)"
+            PRERELEASE=$(jq -r '.prerelease // false' upstream-release.json)
+            BODY=$(jq -r '.body // empty' upstream-release.json)
+          else
+            echo "upstream release notes for $TAG are not available yet"
+            TITLE="$REL_TAG (upstream $TAG, SYCL fp16)"
+            PRERELEASE=false
+            BODY="Upstream release notes: https://github.com/$UPSTREAM/releases/tag/$TAG"
+          fi
+          echo "$TITLE" > release-title.txt
+          echo "$PRERELEASE" > release-prerelease.txt
+          {
+            echo "> **Windows x64 SYCL fp16 build (unofficial)**"
+            echo ">"
+            echo "> Our release \`$REL_TAG\` is built from upstream tag \`$TAG\` (commit \`$SHA\`) with \`GGML_SYCL_F16=ON\` (FP16)."
+            echo "> Asset name matches the upstream version: \`llama-$TAG-bin-win-sycl-fp16-x64.zip\` — full official-format Windows package (llama-server with embedded web UI, llama-cli, llama-bench, ..., all \`ggml-cpu-*\` variants) plus \`ggml-sycl.dll\` compiled with FP16 and the oneAPI runtime DLLs."
+            echo "> Upstream release: https://github.com/$UPSTREAM/releases/tag/$TAG"
+            echo ""
+            printf '%s\n' "$BODY"
+          } > release-notes.md
+          echo "title: $TITLE prerelease: $PRERELEASE"
+          head -n 10 release-notes.md
+
+      - name: Remember built release tag (moves master to this commit)
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          REL_TAG: ${{ needs.check.outputs.rel_tag }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -317,3 +354,36 @@ jobs:
           fi
           git commit -m "sycl-fp16: built $TAG"
           git push || { git pull --rebase origin master && git push; }
+
+      - name: Create fork release on our own tag at HEAD of master
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          REL_TAG: ${{ needs.check.outputs.rel_tag }}
+        run: |
+          set -euo pipefail
+          ASSET="llama-${TAG}-bin-win-sycl-fp16-x64.zip"
+          TITLE=$(cat release-title.txt)
+          PRE=$(cat release-prerelease.txt 2>/dev/null || echo false)
+          BODY=$(cat release-notes.md)
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "our tag=$REL_TAG at $HEAD_SHA, upstream=$TAG, asset=$ASSET"
+          # create the tag on our master HEAD (this commit is in fork history, so bot push is allowed)
+          if git ls-remote origin "refs/tags/$REL_TAG" | grep -q .; then
+            echo "tag $REL_TAG already exists on origin"
+          else
+            git tag "$REL_TAG" "$HEAD_SHA"
+            git push origin "refs/tags/$REL_TAG:refs/tags/$REL_TAG"
+          fi
+          # release via REST API (POST /releases works with GITHUB_TOKEN)
+          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$REL_TAG" --jq .id 2>/dev/null || true)
+          PRE_BOOL=false
+          if [ "$PRE" = "true" ]; then PRE_BOOL=true; fi
+          if [ -z "$REL_ID" ]; then
+            REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
+              -f "tag_name=$REL_TAG" -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -F "draft=false" -f "body=$BODY" --jq .id)
+          else
+            gh api "repos/$GITHUB_REPOSITORY/releases/$REL_ID" --method PATCH \
+              -f "name=$TITLE" -F "prerelease=$PRE_BOOL" -f "body=$BODY" >/dev/null
+          fi
+          gh release upload "$REL_TAG" "release/$ASSET" --clobber
+          gh release view "$REL_TAG" --json tagName,name,assets --jq '{tag:.tagName,name:.name,assets:[.assets[].name]}'
